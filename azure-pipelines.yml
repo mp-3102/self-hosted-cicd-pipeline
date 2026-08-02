@@ -1,0 +1,115 @@
+trigger:
+  branches:
+    include:
+      - dev
+      - test
+      - main
+
+variables:
+  registryUrl: "localhost:5000"     
+  imageName: "sample-app"
+  imageTag: "$(Build.BuildId)"
+
+stages:
+
+  - stage: Test
+    displayName: "Run tests (quality gate)"
+    jobs:
+      - job: RunTests
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.12"
+
+          - script: |
+              cd app
+              pip install -r requirements.txt
+            displayName: "Install dependencies"
+
+          - script: |
+              cd app
+              pytest tests/ --junitxml=test-results.xml
+            displayName: "Run pytest"
+
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFiles: "app/test-results.xml"
+              testRunTitle: "Unit Tests"
+
+  
+  - stage: Build
+    displayName: "Build and push image"
+    dependsOn: Test
+    condition: succeeded()
+    jobs:
+      - job: BuildAndPush
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - script: |
+              docker build -t $(registryUrl)/$(imageName):$(imageTag) ./app
+              docker tag $(registryUrl)/$(imageName):$(imageTag) \
+                $(registryUrl)/$(imageName):$(Build.SourceBranchName)-latest
+            displayName: "Build Docker image"
+
+          - script: |
+              docker push $(registryUrl)/$(imageName):$(imageTag)
+              docker push $(registryUrl)/$(imageName):$(Build.SourceBranchName)-latest
+            displayName: "Push to self-hosted registry"
+
+ 
+  - stage: DeployDev
+    displayName: "Deploy to Dev"
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'dev'))
+    jobs:
+      - deployment: DeployToDev
+        environment: "dev"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    kubectl apply -f k8s/namespaces.yaml
+                    kubectl apply -f k8s/dev/ --record
+                    kubectl rollout status deployment/sample-app -n dev
+                  displayName: "kubectl apply (dev)"
+
+  
+  - stage: DeployTest
+    displayName: "Deploy to Test"
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'test'))
+    jobs:
+      - deployment: DeployToTest
+        environment: "test"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    kubectl apply -f k8s/namespaces.yaml
+                    kubectl apply -f k8s/test/ --record
+                    kubectl rollout status deployment/sample-app -n test
+                  displayName: "kubectl apply (test)"
+
+  
+  - stage: DeployProd
+    displayName: "Deploy to Production"
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'main'))
+    jobs:
+      - deployment: DeployToProd
+        environment: "production"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    kubectl apply -f k8s/namespaces.yaml
+                    kubectl apply -f k8s/prod/ --record
+                    kubectl rollout status deployment/sample-app -n prod
+                  displayName: "kubectl apply (prod)"
